@@ -11,6 +11,7 @@ export default function FileTable({
   title = 'File register',
   resetKey = '',
   showDepartmentFilter = false,
+  showClerkStatus = false,
   departments = [],
   stages = [],
   allowResolvedFilter = true,
@@ -151,6 +152,23 @@ export default function FileTable({
                       {f.submission_kind && f.document_count > 0 ? ' · ' : ''}
                       {f.document_count > 0 && <><Paperclip size={11} /> {f.document_count} doc{f.document_count > 1 ? 's' : ''}</>}
                     </span>
+                  )}
+                  {showClerkStatus && f.status === 'Active' && (
+                    <div className="inline-pills">
+                      <span className={`verify-pill ${f.clerk_verified ? 'ok' : 'pending'}`}>
+                        {f.clerk_verified ? '✓ Clerk verified' : 'No clerk check'}
+                      </span>
+                      {f.pending_clearances > 0 && (
+                        <span className="verify-pill clr">
+                          ⇄ {f.pending_clearances} clearance{f.pending_clearances > 1 ? 's' : ''}
+                        </span>
+                      )}
+                      {f.duplicate_match && (
+                        <span className="verify-pill dup" title={`Similar to ${f.duplicate_match.file_id}: ${f.duplicate_match.title}`}>
+                          Similar: {f.duplicate_match.file_id}
+                        </span>
+                      )}
+                    </div>
                   )}
                 </td>
                 <td>

@@ -181,7 +181,7 @@ export default function Admin({ config, view, onChange, user }) {
             <div>
               <h3>Hybrid AI Provider Settings</h3>
               <p>
-                Active backend: <b>{aiCfg?.active_backend?.toUpperCase() || 'LOCAL'}</b> ({aiCfg?.active_model || 'Local ML'})
+                Active backend: <b>{aiCfg?.active_backend?.toUpperCase() || 'BUILT-IN'}</b> ({aiCfg?.active_model || 'Built-in ML'})
               </p>
             </div>
             <Badge value={aiCfg?.active_backend === 'local' ? 'On track' : 'Active'} />
@@ -190,8 +190,8 @@ export default function Admin({ config, view, onChange, user }) {
             <form className="form-grid" onSubmit={saveAi}>
               <Field label="Provider mode">
                 <select name="provider" defaultValue={aiCfg.configured_provider}>
-                  <option value="auto">Auto (use configured LLM key, else Local ML)</option>
-                  <option value="local">Local ML + Document Parser only</option>
+                  <option value="auto">Auto (use configured LLM key, else Built-in ML)</option>
+                  <option value="local">Built-in ML + Document Parser only</option>
                   <option value="gemini">Google Gemini</option>
                   <option value="openai">OpenAI / Compatible API</option>
                   <option value="ollama">Local Ollama</option>

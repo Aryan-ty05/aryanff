@@ -7,3 +7,4 @@ data/*.db
 data/uploads/
 .env
 *.log
+personal_docs/

@@ -57,6 +57,12 @@ TRAINING = {
         'budget head confirmation pending at Finance secretariat',
         'encroachment demarcation report requested from Revenue patwari',
         'structural safety clearance awaited from Public Works chief engineer',
+        'building layout and zoning NOC awaited from Urban Planning department',
+        'land-use conversion clearance pending with Urban Planning authority',
+        'floor area ratio approval referred to Urban Planning cell',
+        'title deed legal vetting awaited from Legal & Compliance department',
+        'court stay verification pending with Legal & Compliance wing',
+        'regulatory compliance opinion requested from Legal & Compliance office',
     ],
     'verification_pending': [
         'verification pending records under checking',
@@ -179,7 +185,26 @@ REASON_URGENCY = {
 }
 
 
-def diagnose(text, title='', submission_text='', document_text='', stage=''):
+DEPARTMENT_PATTERNS = [
+    ('Revenue', ('revenue',)),
+    ('Finance', ('finance',)),
+    ('Public Works', ('public works',)),
+    ('Urban Planning', ('urban planning', 'town planning')),
+    ('Legal & Compliance', ('legal & compliance', 'legal and compliance', 'legal department', 'legal wing', 'legal vetting')),
+]
+
+
+def _extract_departments(text_lower, exclude_dept=None):
+    found = []
+    for name, needles in DEPARTMENT_PATTERNS:
+        if exclude_dept and name.lower() == exclude_dept.lower():
+            continue
+        if any(needle in text_lower for needle in needles):
+            found.append(name)
+    return found
+
+
+def diagnose(text, title='', submission_text='', document_text='', stage='', exclude_dept=None):
     """Classify delay cause from remark text and optional multi-source context."""
     combined_parts = []
     if text and text.strip():
@@ -213,7 +238,7 @@ def diagnose(text, title='', submission_text='', document_text='', stage=''):
         reason = best_label
         final_conf = round(confidence, 2)
 
-    departments = [d for d in ['Revenue', 'Finance', 'Public Works'] if d.lower() in full_text.lower()]
+    departments = _extract_departments(full_text.lower(), exclude_dept=exclude_dept)
     return reason, final_conf, departments[0] if departments else None
 
 
@@ -228,12 +253,14 @@ def analyze(file, remark, sla, title='', submission_text='', document_text='', e
     stage_ratios = baseline_X[baseline_X[:, 1] == stage_idx][:, 0]
     percentile = int(round(np.mean(stage_ratios <= ratio) * 100))
 
+    own_dept = file.department.name if getattr(file, 'department', None) else None
     reason, confidence, dependency = diagnose(
         remark,
         title=title or getattr(file, 'title', ''),
         submission_text=submission_text,
         document_text=document_text,
         stage=file.stage,
+        exclude_dept=own_dept,
     )
 
     # Avoid attributing blocking dependency to the file's own department if mentioned trivially

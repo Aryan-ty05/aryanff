@@ -90,3 +90,18 @@ class AppSetting(Base):
     key=Column(String,primary_key=True)
     value=Column(Text,default='')
     updated_at=Column(String,default=now)
+
+class ClearanceRequest(Base):
+    """Actionable inter-department clearance ticket linked to an owning file."""
+    __tablename__='clearance_requests'
+    id=Column(Integer,primary_key=True)
+    file_id=Column(String,ForeignKey('files.id'),nullable=False,index=True)
+    from_department_id=Column(Integer,ForeignKey('departments.id'),nullable=False)
+    to_department_id=Column(Integer,ForeignKey('departments.id'),nullable=False,index=True)
+    requested_by=Column(Integer,ForeignKey('users.id'),nullable=False)
+    request_note=Column(Text,nullable=False)
+    status=Column(String,default='Pending',index=True)
+    response_note=Column(Text,default='')
+    responded_by=Column(Integer,ForeignKey('users.id'),nullable=True)
+    created_at=Column(String,default=now)
+    responded_at=Column(String,nullable=True)

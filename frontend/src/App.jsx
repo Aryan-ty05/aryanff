@@ -36,7 +36,7 @@ const titles = {
   alerts: ['Stay ahead of the delay', 'Active alerts clear automatically when file movement resumes.'],
   users: ['The right access for every role', 'Manage people, permissions and department access.'],
   rules: ['Set the standard for progress', 'Configure stage timelines for each department.'],
-  ai: ['Hybrid AI integration', 'Configure Gemini, OpenAI-compatible, Ollama, or local ML intelligence.'],
+  ai: ['Hybrid AI integration', 'Configure Gemini, OpenAI-compatible, Ollama, or built-in ML intelligence.'],
   audit: ['Every decision, accounted for', 'Trace changes to files, rules and user accounts.'],
 };
 

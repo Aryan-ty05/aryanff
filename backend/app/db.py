@@ -6,6 +6,12 @@ from sqlalchemy.orm import DeclarativeBase, sessionmaker
 ROOT = Path(__file__).resolve().parents[2]
 ROOT.joinpath('data').mkdir(exist_ok=True)
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv(ROOT / '.env', override=False)
+except Exception:
+    pass
+
 def normalize_database_url(url):
     if url.startswith('postgres://'):
         return url.replace('postgres://', 'postgresql+psycopg://', 1)

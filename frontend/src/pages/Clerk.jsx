@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Plus, FileCheck, Files, CheckCircle2 } from 'lucide-react';
 import { api } from '../api';
 import { Field, Stat } from '../components/UI';
 import { SubmissionForm, Receipt } from '../components/CitizenServices';
 import FileTable from '../components/FileTable';
+import ClearanceInbox from '../components/ClearanceInbox';
 
 function localDatetimeMax() {
   const now = new Date();
@@ -16,6 +17,29 @@ export default function Clerk({ files, user, config, onSelect, onChange, view })
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
+  const [bucket, setBucket] = useState('verify');
+  const [clearances, setClearances] = useState([]);
+
+  async function loadClearances() {
+    try {
+      setClearances(await api('/clearances?box=incoming'));
+    } catch {
+      setClearances([]);
+    }
+  }
+
+  useEffect(() => {
+    loadClearances();
+  }, [files.length, view]);
+
+  const pendingClearances = useMemo(() => clearances.filter(c => c.status === 'Pending'), [clearances]);
+
+  const active = useMemo(() => files.filter(f => f.status === 'Active'), [files]);
+  const toVerify = useMemo(
+    () => active.filter(f => !f.clerk_verified && (f.stage === 'Submission' || f.stage === 'Verification')),
+    [active]
+  );
+  const handedOff = useMemo(() => active.filter(f => f.clerk_verified), [active]);
 
   async function submit(e) {
     e.preventDefault();
@@ -68,8 +92,8 @@ export default function Clerk({ files, user, config, onSelect, onChange, view })
   return (
     <>
       <div className="stats three">
-        <Stat label="Department register" value={files.length} description="All recorded files" icon={Files} tone="teal" />
-        <Stat label="In processing" value={files.filter(f => f.status === 'Active').length} description="Keep movements up to date" icon={FileCheck} tone="info" />
+        <Stat label="Needs verification" value={toVerify.length} description="Untouched incoming files" icon={Files} tone="warning" />
+        <Stat label="Verified / active" value={handedOff.length} description="Checked and handed off" icon={FileCheck} tone="info" />
         <Stat label="Completed" value={files.filter(f => f.status !== 'Active').length} description="Resolved or rejected" icon={CheckCircle2} tone="success" />
       </div>
 
@@ -124,13 +148,52 @@ export default function Clerk({ files, user, config, onSelect, onChange, view })
         </section>
       )}
 
-      <FileTable
-        files={files}
-        onSelect={onSelect}
-        title="Department file register"
-        resetKey={view}
-        stages={config.stages}
-      />
+      {(() => {
+        const tabs = [
+          { id: 'verify', label: 'Needs verification', count: toVerify.length, rows: toVerify, title: 'Untouched files awaiting clerk verification' },
+          { id: 'clearances', label: 'Incoming clearances', count: pendingClearances.length },
+          { id: 'verified', label: 'Verified / Handed off', count: handedOff.length, rows: handedOff, title: 'Active files already checked by a clerk' },
+          { id: 'all', label: 'All files', count: files.length, rows: files, title: 'Department file register' },
+        ];
+        const current = tabs.find(t => t.id === bucket) || tabs[0];
+        return (
+          <>
+            <div className="queue-tabs" role="tablist" aria-label="Clerk worklist filters">
+              {tabs.map(t => (
+                <button
+                  key={t.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={current.id === t.id}
+                  className={current.id === t.id ? 'queue-tab active' : 'queue-tab'}
+                  onClick={() => setBucket(t.id)}
+                >
+                  <span>{t.label}</span>
+                  <span className="queue-tab-count">{t.count}</span>
+                </button>
+              ))}
+            </div>
+            {current.id === 'clearances' ? (
+              <ClearanceInbox
+                clearances={clearances}
+                onUpdated={async () => {
+                  await loadClearances();
+                  await onChange?.();
+                }}
+              />
+            ) : (
+              <FileTable
+                files={current.rows}
+                onSelect={onSelect}
+                title={current.title}
+                resetKey={`${view}-${current.id}`}
+                stages={config.stages}
+                showClerkStatus
+              />
+            )}
+          </>
+        );
+      })()}
     </>
   );
 }

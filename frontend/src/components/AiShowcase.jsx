@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useState } from 'react';
-import { Sparkles, FileCheck, RefreshCw, MessageSquare, Send, Bot } from 'lucide-react';
+import { Sparkles, FileCheck, RefreshCw, MessageSquare, Send } from 'lucide-react';
 import { api } from '../api';
 import { AiScanBar, Badge, ThinkingDots } from './UI';
 
@@ -75,17 +75,10 @@ export default function AiShowcase({ file }) {
     }
   }
 
-  const providerLabel = brief
-    ? brief.provider === 'local'
-      ? brief.model
-      : `${brief.provider.toUpperCase()} · ${brief.model}`
-    : 'Local ML + Document Parser Ready';
-
   return (
     <section className={`ai-showcase${busy || asking ? ' is-busy' : ''}`}>
       <div className="ai-showcase-heading">
         <h3><Sparkles size={20} /> AI Case Copilot</h3>
-        <span className="pill"><Bot size={13} /> {providerLabel}</span>
       </div>
       <p>Synthesize uploaded attachments, remarks, SLA metrics, and ask case-specific questions.</p>
 

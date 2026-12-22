@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { X, Sparkles, Clock, CheckCircle2, Paperclip, Upload, Download, ArrowLeft, ShieldAlert, Database, UserCheck } from 'lucide-react';
+import { X, Sparkles, Clock, CheckCircle2, Paperclip, Upload, Download, ArrowLeft, ShieldAlert, Database, UserCheck, ArrowRightLeft, Copy } from 'lucide-react';
 import { api, fileToUploadPayload, labels, reason } from '../api';
 import { Badge, ConfirmBar, Field } from './UI';
 import StaffCitizenPanel from './StaffCitizenPanel';
@@ -23,6 +23,8 @@ export default function FileDetail({ id, user, config, onClose, onChange }) {
   const [prefillSignal, setPrefillSignal] = useState(0);
   const [registry, setRegistry] = useState(null);
   const [regBusy, setRegBusy] = useState(false);
+  const [clrDept, setClrDept] = useState('');
+  const [clrNote, setClrNote] = useState('');
 
   const drawerRef = useRef(null);
   const closeBtnRef = useRef(null);
@@ -84,6 +86,27 @@ export default function FileDetail({ id, user, config, onClose, onChange }) {
       }
     };
   }, [id]);
+
+  async function requestClearance() {
+    if (!clrDept || clrNote.trim().length < 5) return;
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      await api(`/files/${id}/clearances`, {
+        method: 'POST',
+        body: { to_department_id: Number(clrDept), note: clrNote.trim() },
+      });
+      setClrNote('');
+      setMessage('Clearance request sent to the selected department.');
+      await load();
+      await onChange?.();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function saveDecision() {
     setBusy(true);
@@ -323,6 +346,27 @@ export default function FileDetail({ id, user, config, onClose, onChange }) {
               </details>
             </div>
 
+            {file.possible_duplicates?.length > 0 && (
+              <div className="dup-banner" role="status">
+                <Copy size={16} />
+                <div>
+                  <b>Possible duplicate filing detected</b>
+                  <p>
+                    Similar to{' '}
+                    {file.possible_duplicates.map((d, idx) => (
+                      <React.Fragment key={d.file_id}>
+                        {idx > 0 ? ', ' : ''}
+                        <strong>{d.file_id}</strong> ({d.title} · {Math.round(d.similarity * 100)}% match, {d.stage})
+                      </React.Fragment>
+                    ))}.
+                    {user.role === 'clerk'
+                      ? ' Add an internal remark if this is a repeat filing so the Section Officer can review or reject it.'
+                      : ' Review before approving — reject if confirmed as a duplicate.'}
+                  </p>
+                </div>
+              </div>
+            )}
+
             <div className="drawer-tabs" role="tablist" aria-label="File sections">
               <button
                 type="button"
@@ -415,7 +459,7 @@ export default function FileDetail({ id, user, config, onClose, onChange }) {
                               if (next !== 'Reject' && confirmMode === 'reject') setConfirmMode(null);
                             }}
                           >
-                            {['Follow up', 'Request information', 'Review', 'Escalate', 'Dismiss recommendation'].map(a => (
+                            {['Follow up', 'Request information', 'Review', 'Escalate'].map(a => (
                               <option key={a} value={a}>{a}</option>
                             ))}
                             <option value="Reject">Reject file (close permanently)</option>
@@ -559,12 +603,82 @@ export default function FileDetail({ id, user, config, onClose, onChange }) {
                     )}
                   </section>
                 ) : (
-                  <p className="muted">
+                    <p className="muted">
                     {file.status !== 'Active'
                       ? `This file is closed (${file.status}) and is read-only.`
                       : 'Read-only monitoring view.'}
                   </p>
                 )}
+
+                <section className="panel" style={{ marginTop: 18 }}>
+                  <div className="panel-heading" style={{ padding: '16px 18px' }}>
+                    <div>
+                      <h3 style={{ fontSize: 15 }}><ArrowRightLeft size={16} /> Cross-department clearances</h3>
+                      <p style={{ fontSize: 12.5 }}>Send an actionable clearance task directly into another department&apos;s inbox.</p>
+                    </div>
+                    <span className="count">
+                      {(file.clearances || []).filter(c => c.status === 'Pending').length} pending
+                    </span>
+                  </div>
+                  <div style={{ padding: '0 18px 18px' }}>
+                    {(file.clearances || []).length > 0 && (
+                      <div className="clearance-list" style={{ padding: 0, marginBottom: 14 }}>
+                        {file.clearances.map(c => (
+                          <div key={c.id} className={`clearance-card compact ${c.status.toLowerCase()}`}>
+                            <div className="clearance-head">
+                              <div>
+                                <b>To: {c.to_department}</b>
+                                <small>
+                                  Requested by {c.requested_by_name} ({c.requested_by_role})
+                                </small>
+                              </div>
+                              <Badge value={c.status === 'Cleared' ? 'On track' : c.status === 'Returned' ? 'At risk' : 'In progress'} />
+                            </div>
+                            <p className="clearance-note">{c.request_note}</p>
+                            {c.status !== 'Pending' && (
+                              <p className="clearance-outcome">
+                                <strong>{c.status}</strong>
+                                {c.responded_by_name ? ` by ${c.responded_by_name} (${c.responded_by_role})` : ''}: {c.response_note}
+                              </p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {['clerk', 'officer'].includes(user.role) && file.status === 'Active' && (
+                      <div className="sub-action-box">
+                        <h4>Request clearance from another department</h4>
+                        <Field label="Target department">
+                          <select value={clrDept} onChange={e => setClrDept(e.target.value)}>
+                            <option value="">Select department…</option>
+                            {config.departments
+                              .filter(d => d.id !== file.department_id)
+                              .map(d => (
+                                <option key={d.id} value={d.id}>{d.name}</option>
+                              ))}
+                          </select>
+                        </Field>
+                        <Field label="Clearance note (min 5 characters)">
+                          <textarea
+                            value={clrNote}
+                            onChange={e => setClrNote(e.target.value)}
+                            placeholder="Explain what NOC, tax verification, or report is needed…"
+                            style={{ minHeight: 62 }}
+                          />
+                        </Field>
+                        <button
+                          type="button"
+                          className="primary"
+                          disabled={busy || !clrDept || clrNote.trim().length < 5}
+                          onClick={requestClearance}
+                        >
+                          <ArrowRightLeft size={14} /> Request clearance
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </section>
               </div>
             )}
 
@@ -605,7 +719,7 @@ export default function FileDetail({ id, user, config, onClose, onChange }) {
                     </>
                   ) : (
                     <p className="muted" style={{ margin: 0 }}>
-                      Cross-check Revenue Land/Tax Ledger, Finance PFMS Treasury, Public Works GIS, and e-District document records against this file.
+                      Cross-check Revenue Land/Tax Ledger, Finance PFMS Treasury, Public Works GIS, Urban Planning Zoning, Legal &amp; Compliance, and e-District document records against this file.
                     </p>
                   )}
                 </section>

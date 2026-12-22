@@ -1,17 +1,35 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Clock, Files, CheckCircle2, ArrowRight, FileCheck2, History } from 'lucide-react';
+import { api } from '../api';
 import { Badge, Empty, Stat } from '../components/UI';
 import FileTable from '../components/FileTable';
 import QueueCopilot from '../components/QueueCopilot';
+import ClearanceInbox from '../components/ClearanceInbox';
 
 export default function Officer({ files, config, onSelect, onNavigate, view }) {
   const [bucket, setBucket] = useState('all');
+  const [clearances, setClearances] = useState([]);
+
+  async function loadClearances() {
+    try {
+      setClearances(await api('/clearances?box=incoming'));
+    } catch {
+      setClearances([]);
+    }
+  }
+
+  useEffect(() => {
+    loadClearances();
+  }, [files.length, view]);
+
+  const pendingClearances = useMemo(() => clearances.filter(c => c.status === 'Pending'), [clearances]);
 
   const active = useMemo(() => files.filter(f => f.status === 'Active'), [files]);
   const breached = useMemo(() => active.filter(f => f.analysis.status === 'Breached'), [active]);
   const risk = useMemo(() => active.filter(f => f.analysis.status === 'At risk'), [active]);
   const closedFiles = useMemo(() => files.filter(f => f.status !== 'Active'), [files]);
   const approvalQueue = useMemo(() => active.filter(f => f.stage === 'Officer Approval'), [active]);
+  const clerkVerifiedQueue = useMemo(() => active.filter(f => f.clerk_verified), [active]);
   const escalatedQueue = useMemo(() => active.filter(f => f.escalated), [active]);
   const waitingQueue = useMemo(
     () => active.filter(f => f.analysis.blocking_department || f.analysis.delay_reason === 'missing_info'),
@@ -22,11 +40,13 @@ export default function Officer({ files, config, onSelect, onNavigate, view }) {
 
   if (view === 'queue') {
     const buckets = [
-      { id: 'all', label: 'All active', rows: active, title: 'All active files in your department' },
-      { id: 'overdue', label: 'Overdue', rows: breached, title: 'Overdue files past their stage time limit' },
-      { id: 'approval', label: 'Ready for approval', rows: approvalQueue, title: 'Files awaiting Officer Approval' },
-      { id: 'escalated', label: 'Escalated', rows: escalatedQueue, title: 'Escalated active files' },
-      { id: 'waiting', label: 'Waiting on others', rows: waitingQueue, title: 'Waiting on external departments or citizen info' },
+      { id: 'all', label: 'All active', count: active.length, rows: active, title: 'All active files in your department' },
+      { id: 'verified', label: 'Clerk verified', count: clerkVerifiedQueue.length, rows: clerkVerifiedQueue, title: 'Active files verified by a clerk' },
+      { id: 'approval', label: 'Ready for approval', count: approvalQueue.length, rows: approvalQueue, title: 'Files awaiting Officer Approval' },
+      { id: 'clearances', label: 'Incoming clearances', count: pendingClearances.length },
+      { id: 'overdue', label: 'Overdue', count: breached.length, rows: breached, title: 'Overdue files past their stage time limit' },
+      { id: 'escalated', label: 'Escalated', count: escalatedQueue.length, rows: escalatedQueue, title: 'Escalated active files' },
+      { id: 'waiting', label: 'Waiting on others', count: waitingQueue.length, rows: waitingQueue, title: 'Waiting on external departments or citizen info' },
     ];
     const current = buckets.find(b => b.id === bucket) || buckets[0];
 
@@ -43,19 +63,24 @@ export default function Officer({ files, config, onSelect, onNavigate, view }) {
               onClick={() => setBucket(b.id)}
             >
               <span>{b.label}</span>
-              <span className="queue-tab-count">{b.rows.length}</span>
+              <span className="queue-tab-count">{b.count}</span>
             </button>
           ))}
         </div>
 
-        <FileTable
-          files={current.rows}
-          onSelect={onSelect}
-          title={current.title}
-          resetKey={`${view}-${current.id}`}
-          stages={config.stages}
-          allowResolvedFilter={false}
-        />
+        {current.id === 'clearances' ? (
+          <ClearanceInbox clearances={clearances} onUpdated={loadClearances} />
+        ) : (
+          <FileTable
+            files={current.rows}
+            onSelect={onSelect}
+            title={current.title}
+            resetKey={`${view}-${current.id}`}
+            stages={config.stages}
+            allowResolvedFilter={false}
+            showClerkStatus
+          />
+        )}
       </>
     );
   }
@@ -104,6 +129,9 @@ export default function Officer({ files, config, onSelect, onNavigate, view }) {
                     <b>{f.id}</b>
                     <span>{f.title}</span>
                     <small>{f.analysis.dwell_hours}h in stage (limit: {f.analysis.sla_hours}h)</small>
+                    <span className={`verify-pill ${f.clerk_verified ? 'ok' : 'pending'}`}>
+                      {f.clerk_verified ? '✓ Clerk verified' : 'No clerk check'}
+                    </span>
                   </div>
                   <Badge value={f.analysis.status} />
                 </button>

@@ -12,7 +12,7 @@ from .db import Base, engine, Session, get_db, ensure_schema
 from .models import *
 from .schemas import *
 from .security import current_user, roles, verify_password, hash_password, create_session, delete_session, session_user
-from .services import seed, refresh, serialize_file, audit
+from .services import seed, refresh, serialize_file, audit, compute_duplicate_map, find_file_duplicates, serialize_clearance
 from .citizen import router as citizen_router, seed_citizen, public_submission
 from .ai_assistant import ai_config, generate_brief, generate_draft_reply, answer_question, triage_queue
 from .doc_parser import save_and_extract
@@ -29,14 +29,21 @@ async def broadcast():
             peers.discard(ws)
 
 
+def _refresh_all_files():
+    with Session() as db:
+        for f in db.scalars(select(File)):
+            refresh(db, f)
+        db.commit()
+
+
 async def timer():
     while True:
         await asyncio.sleep(30)
-        with Session() as db:
-            for f in db.scalars(select(File)):
-                refresh(db, f)
-            db.commit()
-        await broadcast()
+        try:
+            await asyncio.to_thread(_refresh_all_files)
+            await broadcast()
+        except Exception:
+            pass
 
 
 @asynccontextmanager
@@ -139,11 +146,15 @@ def config(user=Depends(current_user), db=Depends(get_db)):
 
 @app.get('/api/files')
 def files(user=Depends(current_user), db=Depends(get_db)):
-    return sorted(
-        [serialize_file(db, f) for f in scope(db, user)],
-        key=lambda f: f['analysis']['priority_score'],
-        reverse=True,
-    )
+    scoped = scope(db, user)
+    dup_map = compute_duplicate_map(db, scoped)
+    rows = []
+    for f in scoped:
+        row = serialize_file(db, f)
+        matches = dup_map.get(f.id) or []
+        row['duplicate_match'] = matches[0] if matches else None
+        rows.append(row)
+    return sorted(rows, key=lambda f: f['analysis']['priority_score'], reverse=True)
 
 
 def file_detail_payload(db, f):
@@ -257,6 +268,15 @@ def file_detail_payload(db, f):
         }
         for d in db.scalars(select(FileDocument).where(FileDocument.file_id == f.id).order_by(FileDocument.id.desc()))
     ]
+    clearances = [
+        serialize_clearance(db, c)
+        for c in db.scalars(
+            select(ClearanceRequest)
+            .where(ClearanceRequest.file_id == f.id)
+            .order_by(ClearanceRequest.id.desc())
+        )
+    ]
+    possible_duplicates = find_file_duplicates(db, f)
     return {
         **serialize_file(db, f),
         'remarks': remarks,
@@ -267,7 +287,141 @@ def file_detail_payload(db, f):
         'completed_by': completed_by,
         'documents': docs,
         'submission': public_submission(db, submission) if submission else None,
+        'clearances': clearances,
+        'possible_duplicates': possible_duplicates,
+        'duplicate_match': possible_duplicates[0] if possible_duplicates else None,
     }
+
+
+@app.get('/api/clearances')
+def list_clearances(box: str = 'incoming', user=Depends(roles('clerk', 'officer', 'monitor', 'admin')), db=Depends(get_db)):
+    q = select(ClearanceRequest).order_by(ClearanceRequest.id.desc())
+    if user.role in ('clerk', 'officer'):
+        if box == 'outgoing':
+            q = q.where(ClearanceRequest.from_department_id == user.department_id)
+        elif box == 'all':
+            q = q.where(
+                (ClearanceRequest.to_department_id == user.department_id)
+                | (ClearanceRequest.from_department_id == user.department_id)
+            )
+        else:
+            q = q.where(ClearanceRequest.to_department_id == user.department_id)
+    rows = list(db.scalars(q))
+    users_by_id = {u.id: u for u in db.scalars(select(User))}
+    depts_by_id = {d.id: d for d in db.scalars(select(Department))}
+    file_ids = {r.file_id for r in rows}
+    files_by_id = (
+        {f.id: f for f in db.scalars(select(File).where(File.id.in_(file_ids)))}
+        if file_ids
+        else {}
+    )
+    return [serialize_clearance(db, r, users_by_id, depts_by_id, files_by_id) for r in rows]
+
+
+@app.post('/api/files/{id}/clearances', status_code=201)
+async def request_clearance(
+    id: str,
+    data: ClearanceRequestInput,
+    user=Depends(roles('clerk', 'officer')),
+    db=Depends(get_db),
+):
+    f = get_file(db, user, id)
+    if f.status in ('Resolved', 'Rejected'):
+        raise HTTPException(409, f'{f.status} files cannot request clearances')
+    target_dept = db.get(Department, data.to_department_id)
+    if not target_dept:
+        raise HTTPException(422, 'Target department not found')
+    if target_dept.id == f.department_id:
+        raise HTTPException(422, 'Choose a different department for cross-department clearance')
+    existing_pending = db.scalar(
+        select(ClearanceRequest).where(
+            ClearanceRequest.file_id == f.id,
+            ClearanceRequest.to_department_id == target_dept.id,
+            ClearanceRequest.status == 'Pending',
+        )
+    )
+    if existing_pending:
+        raise HTTPException(409, f'A clearance request to {target_dept.name} is already pending')
+    req = ClearanceRequest(
+        file_id=f.id,
+        from_department_id=f.department_id,
+        to_department_id=target_dept.id,
+        requested_by=user.id,
+        request_note=data.note.strip(),
+        status='Pending',
+    )
+    db.add(req)
+    db.add(Remark(
+        file_id=f.id,
+        author_id=user.id,
+        text=f'Awaiting clearance from {target_dept.name} department: {data.note.strip()}',
+    ))
+    db.flush()
+    refresh(db, f)
+    audit(db, user, 'CLEARANCE_REQUESTED', f.id, f'Requested from {target_dept.name}: {data.note.strip()}')
+    db.commit()
+    await broadcast()
+    return serialize_clearance(db, req)
+
+
+@app.post('/api/clearances/{clearance_id}/respond')
+async def respond_clearance(
+    clearance_id: int,
+    data: ClearanceResponseInput,
+    user=Depends(roles('clerk', 'officer')),
+    db=Depends(get_db),
+):
+    req = db.get(ClearanceRequest, clearance_id)
+    if not req:
+        raise HTTPException(404, 'Clearance request not found')
+    if req.to_department_id != user.department_id:
+        raise HTTPException(403, 'Only the requested department can respond to this clearance')
+    if req.status != 'Pending':
+        raise HTTPException(409, f'Clearance request is already {req.status.lower()}')
+    target_dept = db.get(Department, req.to_department_id)
+    f = db.get(File, req.file_id)
+    uploaded_names = []
+    if data.documents:
+        for item in data.documents:
+            try:
+                info = save_and_extract(req.file_id, item.filename, item.content_base64, item.content_type)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            doc = FileDocument(
+                file_id=req.file_id,
+                filename=info['filename'],
+                content_type=info['content_type'],
+                size_bytes=info['size_bytes'],
+                storage_path=info['storage_path'],
+                extracted_text=info['extracted_text'],
+                extraction_method=info['extraction_method'],
+                uploaded_by=user.id,
+                uploader_role=f'{target_dept.name} {user.role}',
+                is_public=True,
+            )
+            db.add(doc)
+            uploaded_names.append(doc.filename)
+    req.status = data.status
+    req.response_note = data.response_note.strip()
+    req.responded_by = user.id
+    req.responded_at = now()
+    if f and f.status == 'Active':
+        verb = 'cleared' if data.status == 'Cleared' else 'returned'
+        doc_suffix = f' (attached: {", ".join(uploaded_names)})' if uploaded_names else ''
+        db.add(Remark(
+            file_id=f.id,
+            author_id=user.id,
+            text=f'{target_dept.name} {verb} clearance request ({user.name} · {user.role}): {req.response_note}{doc_suffix}',
+        ))
+        db.flush()
+        refresh(db, f)
+    audit_detail = f'{target_dept.name}: {req.response_note}'
+    if uploaded_names:
+        audit_detail += f' [docs: {", ".join(uploaded_names)}]'
+    audit(db, user, f'CLEARANCE_{data.status.upper()}', req.file_id, audit_detail)
+    db.commit()
+    await broadcast()
+    return serialize_clearance(db, req)
 
 
 @app.get('/api/files/{id}')
@@ -319,16 +473,29 @@ async def upload_document(
 
 @app.get('/api/files/{id}/documents/{doc_id}/content')
 def download_document(id: str, doc_id: int, user=Depends(current_user), db=Depends(get_db)):
+    via_clearance = False
     if user.role == 'citizen':
         s = db.scalar(select(Submission).where(Submission.file_id == id, Submission.citizen_id == user.id))
         if not s:
             raise HTTPException(403, 'Access denied')
     else:
-        get_file(db, user, id)
+        f = db.get(File, id)
+        if not f:
+            raise HTTPException(404, 'File not found')
+        if user.role in ('officer', 'clerk') and f.department_id != user.department_id:
+            shared = db.scalar(
+                select(ClearanceRequest.id).where(
+                    ClearanceRequest.file_id == id,
+                    ClearanceRequest.to_department_id == user.department_id,
+                ).limit(1)
+            )
+            if not shared:
+                raise HTTPException(403, 'File belongs to another department')
+            via_clearance = True
     doc = db.get(FileDocument, doc_id)
     if not doc or doc.file_id != id:
         raise HTTPException(404, 'Document not found')
-    if user.role == 'citizen' and not doc.is_public:
+    if (user.role == 'citizen' or via_clearance) and not doc.is_public:
         raise HTTPException(403, 'Document is internal only')
     path = Path(doc.storage_path)
     if not path.exists():

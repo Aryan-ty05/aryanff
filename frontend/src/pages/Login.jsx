@@ -11,6 +11,8 @@ const DEMO_STAFF_ACCOUNTS = [
   { role: 'Administrator', dept: 'Organisation', email: 'admin@fileflow.app' },
   { role: 'Section Officer', dept: 'Finance', email: 'finance.officer@fileflow.app' },
   { role: 'Section Officer', dept: 'Public Works', email: 'pw.officer@fileflow.app' },
+  { role: 'Section Officer', dept: 'Urban Planning', email: 'planning.officer@fileflow.app' },
+  { role: 'Section Officer', dept: 'Legal & Compliance', email: 'legal.officer@fileflow.app' },
 ];
 
 export default function Login({ onLogin, notice = '' }) {

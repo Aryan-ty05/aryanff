@@ -5,6 +5,8 @@ import os
 import secrets
 from datetime import datetime, timedelta, timezone
 from sqlalchemy import select, text
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 from .models import *
 from .intelligence import analyze
 from .security import hash_password
@@ -60,6 +62,21 @@ def refresh(db, file):
         document_text=doc_text,
         evidence_sources=evidence_sources,
     )
+    pending_reqs = list(db.scalars(
+        select(ClearanceRequest).where(ClearanceRequest.file_id == file.id, ClearanceRequest.status == 'Pending')
+    ))
+    if pending_reqs:
+        target_name = db.get(Department, pending_reqs[0].to_department_id).name
+        if not result.get('blocking_department'):
+            result['blocking_department'] = target_name
+        if result.get('delay_reason') == 'unclassified':
+            result['delay_reason'] = 'cross_dept_dependency'
+            result['confidence'] = 0.9
+    elif remarks and 'cleared clearance request' in remarks[0].text.lower():
+        result['blocking_department'] = None
+        if result.get('delay_reason') == 'cross_dept_dependency':
+            result['delay_reason'] = 'unclassified'
+            result['confidence'] = 0
     row = db.scalar(select(Analysis).where(Analysis.file_id == file.id))
     if not row:
         row = Analysis(file_id=file.id)
@@ -99,6 +116,28 @@ def serialize_file(db, file):
         latest_action
         and latest_action.officer_decision == 'Dismiss recommendation'
     )
+    clerk_verified = False
+    if file.stage != 'Submission':
+        clerk_moved = db.scalar(
+            select(Movement.id)
+            .join(User, Movement.actor_id == User.id)
+            .where(Movement.file_id == file.id, User.role == 'clerk', Movement.to_stage != 'Submission')
+            .limit(1)
+        )
+        clerk_remarked = (
+            db.scalar(
+                select(Remark.id)
+                .join(User, Remark.author_id == User.id)
+                .where(Remark.file_id == file.id, User.role == 'clerk')
+                .limit(1)
+            )
+            if not clerk_moved
+            else None
+        )
+        clerk_verified = bool(clerk_moved or clerk_remarked)
+    pending_clearances = len(list(db.scalars(
+        select(ClearanceRequest.id).where(ClearanceRequest.file_id == file.id, ClearanceRequest.status == 'Pending')
+    )))
     return {
         **{key: getattr(file, key) for key in ['id', 'title', 'department_id', 'stage', 'entered_at', 'impact', 'status']},
         'department': db.get(Department, file.department_id).name,
@@ -109,6 +148,108 @@ def serialize_file(db, file):
         'escalated': has_escalation,
         'document_count': doc_count,
         'recommendation_dismissed': dismissed,
+        'clerk_verified': clerk_verified,
+        'pending_clearances': pending_clearances,
+    }
+
+
+def compute_duplicate_map(db, files, threshold=0.60, limit=3):
+    """Compute possible duplicate matches per file within each department using TF-IDF cosine similarity."""
+    if not files:
+        return {}
+    file_ids = [f.id for f in files]
+    subs = {
+        s.file_id: s.description or ''
+        for s in db.scalars(select(Submission).where(Submission.file_id.in_(file_ids)))
+    }
+    by_dept = {}
+    for f in files:
+        by_dept.setdefault(f.department_id, []).append(f)
+
+    result = {f.id: [] for f in files}
+    for dept_files in by_dept.values():
+        if len(dept_files) < 2:
+            continue
+        texts = [f"{f.title} {subs.get(f.id, '')}".strip() for f in dept_files]
+        try:
+            vec = TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True, stop_words='english')
+            matrix = vec.fit_transform(texts)
+            if matrix.shape[1] == 0:
+                continue
+            sims = cosine_similarity(matrix)
+        except ValueError:
+            continue
+        for i, src in enumerate(dept_files):
+            matches = []
+            for j, other in enumerate(dept_files):
+                if i == j or other.status == 'Rejected':
+                    continue
+                score = float(sims[i, j])
+                if score >= threshold:
+                    matches.append({
+                        'file_id': other.id,
+                        'title': other.title,
+                        'stage': other.stage,
+                        'status': other.status,
+                        'similarity': round(score, 2),
+                    })
+            matches.sort(key=lambda m: m['similarity'], reverse=True)
+            result[src.id] = matches[:limit]
+    return result
+
+
+def find_file_duplicates(db, target_file, threshold=0.60, limit=3):
+    """Find possible duplicate matches for a single file within its owning department."""
+    dept_files = list(db.scalars(select(File).where(File.department_id == target_file.department_id)))
+    return compute_duplicate_map(db, dept_files, threshold=threshold, limit=limit).get(target_file.id, [])
+
+
+def serialize_clearance(db, req, users_by_id=None, depts_by_id=None, files_by_id=None):
+    f = files_by_id.get(req.file_id) if files_by_id else db.get(File, req.file_id)
+    from_d = depts_by_id.get(req.from_department_id) if depts_by_id else db.get(Department, req.from_department_id)
+    to_d = depts_by_id.get(req.to_department_id) if depts_by_id else db.get(Department, req.to_department_id)
+    req_u = users_by_id.get(req.requested_by) if users_by_id else db.get(User, req.requested_by)
+    res_u = (users_by_id.get(req.responded_by) if users_by_id else db.get(User, req.responded_by)) if req.responded_by else None
+    sub = db.scalar(select(Submission).where(Submission.file_id == req.file_id))
+    docs = [
+        {
+            'id': d.id,
+            'filename': d.filename,
+            'size_bytes': d.size_bytes,
+            'extraction_method': d.extraction_method,
+            'uploader_role': d.uploader_role,
+            'created_at': d.created_at,
+        }
+        for d in db.scalars(
+            select(FileDocument)
+            .where(FileDocument.file_id == req.file_id, FileDocument.is_public == True)
+            .order_by(FileDocument.id.desc())
+        )
+    ]
+    return {
+        'id': req.id,
+        'file_id': req.file_id,
+        'file_title': f.title if f else req.file_id,
+        'file_stage': f.stage if f else None,
+        'file_status': f.status if f else None,
+        'file_impact': f.impact if f else None,
+        'submission_kind': sub.kind if sub else None,
+        'applicant_name': sub.applicant_name if sub else None,
+        'submission_description': sub.description if sub else '',
+        'documents': docs,
+        'from_department_id': req.from_department_id,
+        'from_department': from_d.name if from_d else str(req.from_department_id),
+        'to_department_id': req.to_department_id,
+        'to_department': to_d.name if to_d else str(req.to_department_id),
+        'requested_by_name': req_u.name if req_u else None,
+        'requested_by_role': req_u.role if req_u else None,
+        'request_note': req.request_note,
+        'status': req.status,
+        'response_note': req.response_note or '',
+        'responded_by_name': res_u.name if res_u else None,
+        'responded_by_role': res_u.role if res_u else None,
+        'created_at': req.created_at,
+        'responded_at': req.responded_at,
     }
 
 
@@ -131,6 +272,76 @@ def _attach_seed_doc(db, file_id: str, filename: str, text_content: str, uploade
     )
 
 
+DEPARTMENTS = ['Revenue', 'Finance', 'Public Works', 'Urban Planning', 'Legal & Compliance']
+DEFAULT_SLA_LIMITS = [24, 72, 120, 48, 24]
+DEMO_STAFF_SPECS = [
+    (1, 'Ananya Sharma', 'officer@fileflow.app', 'officer', 'Revenue'),
+    (2, 'Rahul Verma', 'clerk@fileflow.app', 'clerk', 'Revenue'),
+    (3, 'Meera Rao', 'monitor@fileflow.app', 'monitor', 'Revenue'),
+    (4, 'System Administrator', 'admin@fileflow.app', 'admin', 'Revenue'),
+    (5, 'Vikram Nair', 'finance.officer@fileflow.app', 'officer', 'Finance'),
+    (6, 'Priya Menon', 'finance.clerk@fileflow.app', 'clerk', 'Finance'),
+    (7, 'Arjun Deshmukh', 'pw.officer@fileflow.app', 'officer', 'Public Works'),
+    (8, 'Kavita Joshi', 'pw.clerk@fileflow.app', 'clerk', 'Public Works'),
+    (10, 'Rohan Kulkarni', 'planning.officer@fileflow.app', 'officer', 'Urban Planning'),
+    (11, 'Sneha Iyer', 'planning.clerk@fileflow.app', 'clerk', 'Urban Planning'),
+    (12, 'Nikhil Bansal', 'legal.officer@fileflow.app', 'officer', 'Legal & Compliance'),
+    (13, 'Pooja Nair', 'legal.clerk@fileflow.app', 'clerk', 'Legal & Compliance'),
+]
+
+
+def _sync_pg_sequences(db, tables=('departments', 'users', 'sla_rules')):
+    if db.bind and db.bind.dialect.name == 'postgresql':
+        for tbl in tables:
+            db.execute(
+                text(f"SELECT setval(pg_get_serial_sequence('{tbl}', 'id'), COALESCE((SELECT MAX(id) FROM {tbl}), 1), true)")
+            )
+
+
+def ensure_extended_departments(db, seed_demo_users=True):
+    """Idempotently add any missing default departments, SLA rules, and optional demo staff accounts."""
+    dept_by_name = {d.name: d for d in db.scalars(select(Department))}
+    changed = False
+    for idx, name in enumerate(DEPARTMENTS, 1):
+        if name not in dept_by_name:
+            # Prefer canonical ID if unoccupied so seeded references remain predictable
+            kwargs = {'name': name}
+            if db.get(Department, idx) is None:
+                kwargs['id'] = idx
+            d = Department(**kwargs)
+            db.add(d)
+            db.flush()
+            dept_by_name[name] = d
+            changed = True
+
+    existing_slas = {(s.department_id, s.stage) for s in db.scalars(select(SLA))}
+    for d in dept_by_name.values():
+        for stage, limit in zip(STAGES, DEFAULT_SLA_LIMITS):
+            if (d.id, stage) not in existing_slas:
+                db.add(SLA(department_id=d.id, stage=stage, max_hours=limit, warning_hours=limit * 0.8))
+                changed = True
+
+    if seed_demo_users:
+        existing_emails = {u.email for u in db.scalars(select(User))}
+        pw = hash_password('FileFlow@123')
+        for _, name, email, role, dept_name in DEMO_STAFF_SPECS:
+            if email not in existing_emails:
+                db.add(User(
+                    name=name,
+                    email=email,
+                    password=pw,
+                    role=role,
+                    department_id=dept_by_name[dept_name].id,
+                    active=True,
+                ))
+                changed = True
+
+    if changed:
+        db.flush()
+        _sync_pg_sequences(db)
+        db.commit()
+
+
 def seed(db):
     seed_demo_users = os.environ.get('SEED_DEMO_USERS', 'true').lower() in {'1', 'true', 'yes'}
     admin_email = os.environ.get('ADMIN_EMAIL', '').strip().lower()
@@ -140,11 +351,15 @@ def seed(db):
 
     existing_users = list(db.scalars(select(User)))
     if existing_users:
+        ensure_extended_departments(db, seed_demo_users=seed_demo_users)
         if not seed_demo_users:
             demo_emails = {
                 'officer@fileflow.app', 'clerk@fileflow.app', 'monitor@fileflow.app',
                 'admin@fileflow.app', 'finance.officer@fileflow.app', 'finance.clerk@fileflow.app',
-                'pw.officer@fileflow.app', 'pw.clerk@fileflow.app', 'citizen@fileflow.app',
+                'pw.officer@fileflow.app', 'pw.clerk@fileflow.app',
+                'planning.officer@fileflow.app', 'planning.clerk@fileflow.app',
+                'legal.officer@fileflow.app', 'legal.clerk@fileflow.app',
+                'citizen@fileflow.app',
             }
             for user in existing_users:
                 if user.email in demo_emails and user.email != admin_email:
@@ -166,7 +381,7 @@ def seed(db):
             admin.active = True
             db.commit()
         return
-    for i, name in enumerate(['Revenue', 'Finance', 'Public Works'], 1):
+    for i, name in enumerate(DEPARTMENTS, 1):
         db.add(Department(id=i, name=name))
     db.flush()
 
@@ -180,6 +395,10 @@ def seed(db):
         (6, 'Priya Menon', 'finance.clerk@fileflow.app', 'clerk', 2),
         (7, 'Arjun Deshmukh', 'pw.officer@fileflow.app', 'officer', 3),
         (8, 'Kavita Joshi', 'pw.clerk@fileflow.app', 'clerk', 3),
+        (10, 'Rohan Kulkarni', 'planning.officer@fileflow.app', 'officer', 4),
+        (11, 'Sneha Iyer', 'planning.clerk@fileflow.app', 'clerk', 4),
+        (12, 'Nikhil Bansal', 'legal.officer@fileflow.app', 'officer', 5),
+        (13, 'Pooja Nair', 'legal.clerk@fileflow.app', 'clerk', 5),
     ]
     for uid, name, email, role, dept in staff_users:
         if uid == 4 and not seed_demo_users:
@@ -207,8 +426,8 @@ def seed(db):
     db.flush()
     db.add(CitizenProfile(user_id=citizen_user.id, phone='+91 98100 44210', locality='Central Ward'))
 
-    for department in range(1, 4):
-        for stage, limit in zip(STAGES, [24, 72, 120, 48, 24]):
+    for department in range(1, len(DEPARTMENTS) + 1):
+        for stage, limit in zip(STAGES, DEFAULT_SLA_LIMITS):
             db.add(SLA(department_id=department, stage=stage, max_hours=limit, warning_hours=limit * 0.8))
     db.flush()
 
@@ -218,13 +437,13 @@ def seed(db):
         'Residence certificate',
         'Road maintenance clearance',
         'Pension verification',
+        'Building plan zoning NOC',
         'Property tax correction',
-        'Community centre proposal',
+        'Title dispute legal vetting',
         'Water connection approval',
-        'Scholarship disbursement',
-        'Building plan review',
-        'Public service application',
-        'Development fund allocation',
+        'Community centre proposal',
+        'Layout conversion approval',
+        'Compliance clearance review',
     ]
     remarks = [
         'Awaiting clearance from Finance department',
@@ -233,12 +452,21 @@ def seed(db):
         'Officer approval signature pending',
         'Documents received and processing normally',
         'Awaiting response from Public Works department',
+        'Zoning NOC awaited from Urban Planning department',
+        'Title vetting pending with Legal & Compliance department',
+        'Tax record confirmation awaited from Revenue department',
     ]
 
+    # Balanced 6 files per department (30 total), preserving existing test file IDs in depts 1/2/3
+    dept_cycle = [
+        1, 2, 3, 1, 2, 4, 1, 5, 3, 1,
+        4, 5, 1, 2, 3, 4, 5, 2, 3, 4,
+        5, 2, 3, 4, 5, 2, 3, 4, 5, 1,
+    ]
     seeded_files = []
     for i in range(30):
         stage = STAGES[i % 5]
-        dept = i % 3 + 1
+        dept = dept_cycle[i]
         hours = [168, 96, 144, 74, 8, 12, 32, 110, 4, 18][i % 10]
         entered = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
         app = Application(citizen_ref=f'SYN-{i + 1:04}')
@@ -257,7 +485,11 @@ def seed(db):
         db.add(file)
         db.flush()
         db.add(Movement(file_id=file.id, from_stage=None, to_stage=stage, entered_at=entered, actor_id=2, note='Initial workflow intake'))
-        db.add(Remark(file_id=file.id, author_id=2, text=remarks[i % 6]))
+        # Pick remark that creates rich cross-department interactions without self-blocking
+        remark_text = remarks[i % len(remarks)]
+        if i == 0:
+            remark_text = 'Awaiting clearance from Finance department'
+        db.add(Remark(file_id=file.id, author_id=2, text=remark_text))
         seeded_files.append(file)
 
     # Link realistic citizen portal & clerk-assisted submissions across 6 of the 30 files
@@ -437,9 +669,5 @@ def seed(db):
     db.flush()
     for file in seeded_files:
         refresh(db, file)
-    if db.bind and db.bind.dialect.name == 'postgresql':
-        for tbl in ('departments', 'users'):
-            db.execute(
-                text(f"SELECT setval(pg_get_serial_sequence('{tbl}', 'id'), COALESCE((SELECT MAX(id) FROM {tbl}), 1), true)")
-            )
+    _sync_pg_sequences(db)
     db.commit()

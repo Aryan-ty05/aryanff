@@ -54,6 +54,13 @@ class UserUpdateInput(BaseModel):
     department_id:int|None=None
 class AIQuestionInput(BaseModel):
     question:str=Field(min_length=3,max_length=600)
+class ClearanceRequestInput(BaseModel):
+    to_department_id:int
+    note:str=Field(min_length=5,max_length=1000)
+class ClearanceResponseInput(BaseModel):
+    status:Literal['Cleared','Returned']
+    response_note:str=Field(min_length=3,max_length=1000)
+    documents:list[DocumentUploadInput]=Field(default_factory=list,max_length=3)
 class AIConfigInput(BaseModel):
     provider:Literal['auto','local','gemini','openai','ollama']
     gemini_api_key:str|None=Field(default=None,max_length=256)

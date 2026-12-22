@@ -118,7 +118,7 @@ class AIConfig:
 
 
 ai_config = AIConfig()
-LOCAL_MODEL_LABEL = 'Local ML + Extractive Analysis'
+LOCAL_MODEL_LABEL = 'Built-in ML + Document Analysis'
 
 
 def _compact(text: str, limit: int = 260) -> str:

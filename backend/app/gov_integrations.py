@@ -172,7 +172,35 @@ def run_department_registry_check(file_payload: dict) -> dict:
             ),
         })
 
-    # 4. e-District / Citizen Certificate Vault Check
+    # 4. Urban Planning & Zoning Registry
+    if dept == 'Urban Planning' or file_payload.get('analysis', {}).get('blocking_department') == 'Urban Planning' or re.search(r'zoning|layout|permit|plinth|far|land-use|urban planning', corpus_low):
+        plan_blocked = file_payload.get('analysis', {}).get('blocking_department') == 'Urban Planning'
+        checks.append({
+            'registry': 'Urban Planning & Zoning Registry (Sandbox)',
+            'reference': f"UP-ZN-{file_payload['id'][-4:]}",
+            'status': 'Pending Clearance' if plan_blocked else 'Zoning Verified',
+            'detail': (
+                'Building layout / land-use NOC awaited from Urban Planning zoning cell before approval.'
+                if plan_blocked
+                else 'Parcel falls within permissible land-use zone; layout parameters checked against master plan.'
+            ),
+        })
+
+    # 5. Legal & Compliance Litigation Desk
+    if dept == 'Legal & Compliance' or file_payload.get('analysis', {}).get('blocking_department') == 'Legal & Compliance' or re.search(r'legal|court|stay|title|litigation|compliance|encumbrance', corpus_low):
+        legal_blocked = file_payload.get('analysis', {}).get('blocking_department') == 'Legal & Compliance'
+        checks.append({
+            'registry': 'Legal & Compliance Register (Sandbox)',
+            'reference': f"LEG-{file_payload['id'][-4:]}",
+            'status': 'Pending Clearance' if legal_blocked else 'No Stay Flagged',
+            'detail': (
+                'Title vetting / court-stay clearance awaited from Legal & Compliance counsel.'
+                if legal_blocked
+                else 'No active litigation stay or compliance hold logged against this reference.'
+            ),
+        })
+
+    # 6. e-District / Citizen Certificate Vault Check
     checks.append({
         'registry': 'e-District Document Verification (Sandbox)',
         'reference': ref_token,
@@ -217,6 +245,6 @@ def integration_catalog() -> list[dict]:
             'kind': 'Simulated Gov Connectors',
             'endpoint': '/api/files/{id}/registry-check',
             'fallback': 'Local deterministic verification',
-            'usage': 'Simulates Revenue Land/Tax, Finance PFMS Treasury, Public Works GIS, and e-District checks from uploaded files.',
+            'usage': 'Simulates Revenue Land/Tax, Finance PFMS Treasury, Public Works GIS, Urban Planning Zoning, Legal & Compliance, and e-District checks from uploaded files.',
         },
     ]
